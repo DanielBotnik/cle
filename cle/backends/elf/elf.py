@@ -5,6 +5,7 @@ import copy
 import logging
 import os
 import pathlib
+import struct
 import xml.etree.ElementTree
 from collections import OrderedDict, defaultdict
 from typing import cast
@@ -602,6 +603,48 @@ class ELF(MetaELF):
             return
 
         self.memory.add_backer(AT.from_lva(mapstart, self).to_rva(), data, overwrite=True)
+
+    def _read_reloc_table(self, section):
+        """
+        Read a whole REL or RELA table at once. Every entry is an offset, an info and, for RELA, an addend.
+        """
+        fields = "QQq" if self._reader.elfclass == 64 else "IIi"
+        if not section.is_RELA():
+            fields = fields[:2]
+        entry = struct.Struct(("<" if self._reader.little_endian else ">") + fields)
+
+        size = section.num_relocations() * entry.size
+        section.stream.seek(section["sh_offset"])
+        data = section.stream.read(min(size, self._reader.stream_len))
+        if len(data) < size:
+            raise ELFParseError(f"Relocation table {section.name} is cut off")
+        return entry.iter_unpack(data)
+
+    def _make_relocs(self, section, symtab, dest_section: Section | None = None):
+        """
+        Make all the relocations of a REL or RELA table.
+        """
+        # The info is the symbol's index followed by the relocation type
+        type_bits = 32 if self._reader.elfclass == 64 else 8
+        type_mask = (1 << type_bits) - 1
+
+        base = -self.linked_base
+        if dest_section is not None and self.is_relocatable:
+            base += dest_section.vaddr - self.mapped_base
+
+        relocs = []
+        for offset, info, *addend in self._read_reloc_table(section):
+            symbol = self.get_symbol(info >> type_bits, symtab)
+            if symbol is None:
+                continue
+            RelocClass = get_relocation(self.arch.name, info & type_mask)
+            if RelocClass is None:
+                continue
+            try:
+                relocs.append(RelocClass(self, symbol, offset + base, *addend))
+            except KeyError:
+                log.error("Malformed relocation: access to unmapped %#x", offset)
+        return relocs
 
     def _make_reloc(self, readelf_reloc, symbol, dest_section: Section | None = None, is_relr: bool = False):
         addend = readelf_reloc.entry.r_addend if readelf_reloc.is_RELA() else None
@@ -1406,8 +1449,12 @@ class ELF(MetaELF):
                 section.name,
             )
             return
-        relocs = []
-        for readelf_reloc in section.iter_relocations():
+
+        # RELR and MIPS64 entries need special care, so they are still read one by one
+        one_by_one = section.header.get("sh_type") == "SHT_RELR" or self.arch.name == "MIPS64"
+        relocs = [] if one_by_one else self._make_relocs(section, symtab, dest_sec)
+        self.relocs.extend(relocs)
+        for readelf_reloc in section.iter_relocations() if one_by_one else ():
             # Handle packed RELR relocations specially
             # These entries lack r_info_sym/r_info_type, so this branch must be
             # exclusive — do NOT fall through into later cases.
@@ -1447,14 +1494,6 @@ class ELF(MetaELF):
                     if reloc is not None:
                         relocs.append(reloc)
                         self.relocs.append(reloc)
-            else:
-                symbol = self.get_symbol(readelf_reloc.entry.r_info_sym, symtab)
-                if symbol is None:
-                    continue
-                reloc = self._make_reloc(readelf_reloc, symbol, dest_sec)
-                if reloc is not None:
-                    relocs.append(reloc)
-                    self.relocs.append(reloc)
 
         self._unpaired_mips_hi16.clear()  # prevents pairing across tables
 

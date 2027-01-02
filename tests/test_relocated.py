@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import io
 import os
+import struct
+
+import pytest
+from elftools.common.exceptions import ELFParseError
+from elftools.elf.elffile import ELFFile
 
 import cle
 
@@ -59,6 +65,21 @@ def test_first_fit():
     # <ELF Object cfg_0, maps [0x400000:0x601047]>,
     # <ELFTLSObj Object ##cle_tls##, maps [0x1000000:0x1030000]>,
     # <ELF Object libc.so.6, maps [0x1234000:0x15f82bf]>]
+
+
+def test_cut_off_relocation_table():
+    filename = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../../binaries/tests/armel/i2c_api.o")
+    with open(filename, "rb") as f:
+        data = bytearray(f.read())
+
+    # Make the first relocation table longer than the file
+    elf = ELFFile(io.BytesIO(data))
+    index = next(i for i, section in enumerate(elf.iter_sections()) if section["sh_type"] == "SHT_REL")
+    sh_size_offset = elf["e_shoff"] + index * elf["e_shentsize"] + 20
+    struct.pack_into("<I", data, sh_size_offset, len(data) // 8 * 8)
+
+    with pytest.raises(ELFParseError):
+        cle.Loader(io.BytesIO(data), auto_load_libs=False)
 
 
 def test_local_symbol_reloc():
