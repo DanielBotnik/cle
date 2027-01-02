@@ -604,13 +604,14 @@ class ELF(MetaELF):
 
         self.memory.add_backer(AT.from_lva(mapstart, self).to_rva(), data, overwrite=True)
 
-    def _read_reloc_table(self, section):
+    def _make_relocs(self, section, symtab, dest_section: Section | None = None):
         """
-        Read a whole REL or RELA table at once. Every entry is an offset, an info and, for RELA, an addend.
+        Make all the relocations of a REL or RELA table, reading the whole table at once.
         """
-        fields = "QQq" if self._reader.elfclass == 64 else "IIi"
+        is_64bit = self._reader.elfclass == 64
+        fields, type_bits, type_mask = ("QQq", 32, 0xFFFFFFFF) if is_64bit else ("IIi", 8, 0xFF)
         if not section.is_RELA():
-            fields = fields[:2]
+            fields = fields[:2]  # no addend
         entry = struct.Struct(("<" if self._reader.little_endian else ">") + fields)
 
         size = section.num_relocations() * entry.size
@@ -618,30 +619,20 @@ class ELF(MetaELF):
         data = section.stream.read(min(size, self._reader.stream_len))
         if len(data) < size:
             raise ELFParseError(f"Relocation table {section.name} is cut off")
-        return entry.iter_unpack(data)
-
-    def _make_relocs(self, section, symtab, dest_section: Section | None = None):
-        """
-        Make all the relocations of a REL or RELA table.
-        """
-        # The info is the symbol's index followed by the relocation type
-        type_bits = 32 if self._reader.elfclass == 64 else 8
-        type_mask = (1 << type_bits) - 1
 
         base = -self.linked_base
         if dest_section is not None and self.is_relocatable:
             base += dest_section.vaddr - self.mapped_base
 
         relocs = []
-        for offset, info, *addend in self._read_reloc_table(section):
+        for offset, info, *addend in entry.iter_unpack(data):
+            # The info is the symbol's index followed by the relocation type
             symbol = self.get_symbol(info >> type_bits, symtab)
-            if symbol is None:
-                continue
             RelocClass = get_relocation(self.arch.name, info & type_mask)
-            if RelocClass is None:
+            if symbol is None or RelocClass is None:
                 continue
             try:
-                relocs.append(RelocClass(self, symbol, offset + base, *addend))
+                relocs.append(RelocClass(self, symbol, base + offset, *addend))
             except KeyError:
                 log.error("Malformed relocation: access to unmapped %#x", offset)
         return relocs
@@ -1450,10 +1441,9 @@ class ELF(MetaELF):
             )
             return
 
-        # RELR and MIPS64 entries need special care, so they are still read one by one
+        # RELR and MIPS64 entries need special care, so they are read one by one
         one_by_one = section.header.get("sh_type") == "SHT_RELR" or self.arch.name == "MIPS64"
         relocs = [] if one_by_one else self._make_relocs(section, symtab, dest_sec)
-        self.relocs.extend(relocs)
         for readelf_reloc in section.iter_relocations() if one_by_one else ():
             # Handle packed RELR relocations specially
             # These entries lack r_info_sym/r_info_type, so this branch must be
@@ -1462,7 +1452,6 @@ class ELF(MetaELF):
                 reloc = self._make_reloc(readelf_reloc, self._nullsymbol, dest_sec, True)
                 if reloc is not None:
                     relocs.append(reloc)
-                    self.relocs.append(reloc)
             # MIPS64 is just plain old fucked up
             # https://www.sourceware.org/ml/libc-alpha/2003-03/msg00153.html
             elif self.arch.name == "MIPS64":
@@ -1481,19 +1470,17 @@ class ELF(MetaELF):
                     reloc = self._make_reloc(readelf_reloc, symbol, dest_sec)
                     if reloc is not None:
                         relocs.append(reloc)
-                        self.relocs.append(reloc)
                 if type_2 != 0:
                     readelf_reloc.entry.r_info_type = type_2
                     reloc = self._make_reloc(readelf_reloc, symbol, dest_sec)
                     if reloc is not None:
                         relocs.append(reloc)
-                        self.relocs.append(reloc)
                 if type_3 != 0:
                     readelf_reloc.entry.r_info_type = type_3
                     reloc = self._make_reloc(readelf_reloc, symbol, dest_sec)
                     if reloc is not None:
                         relocs.append(reloc)
-                        self.relocs.append(reloc)
+        self.relocs.extend(relocs)
 
         self._unpaired_mips_hi16.clear()  # prevents pairing across tables
 
